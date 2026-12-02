@@ -1,4 +1,4 @@
-const configuredBase = import.meta.env.VITE_API_BASE_URL
+const configuredBase = import.meta.env.PROD ? import.meta.env.VITE_API_BASE_URL : ''
 const API_BASE_URL = (configuredBase || '/api/news/').replace(/\/?$/, '/')
 
 async function request(path, options = {}) {

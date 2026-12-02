@@ -4,7 +4,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import requests
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 from rest_framework.test import APIClient
 
 from news.services import fetcher
@@ -544,6 +544,7 @@ class NewsApiTests(SimpleTestCase):
             result = fetcher.get_runtime_status()["scheduler"]
         self.assertEqual(result["cache_age_seconds"], 7200)
 
+    @override_settings(DEBUG=True, NEWS_SCHEDULER_TOKEN="")
     def test_one_shot_refresh_does_not_claim_recurring_scheduler_is_running(self):
         with (
             patch("news.views._last_refresh_request", 0),
@@ -569,6 +570,7 @@ class NewsApiTests(SimpleTestCase):
         self.assertFalse(response.data["scheduler_running"])
         heartbeat.assert_not_called()
 
+    @override_settings(DEBUG=True, NEWS_SCHEDULER_TOKEN="")
     def test_refresh_accepts_a_configured_source_allowlist(self):
         source_names = ["New Indian Express News Sitemap", "News9 Live News Sitemap"]
         refresh_result = {
@@ -594,6 +596,7 @@ class NewsApiTests(SimpleTestCase):
         self.assertEqual(response.status_code, 200)
         refresh.assert_called_once_with(source_names=source_names)
 
+    @override_settings(DEBUG=True, NEWS_SCHEDULER_TOKEN="")
     def test_refresh_rejects_unconfigured_source_names_without_running_collectors(self):
         with (
             patch("news.views._last_refresh_request", 0),
@@ -610,6 +613,7 @@ class NewsApiTests(SimpleTestCase):
         self.assertEqual(response.status_code, 400)
         refresh.assert_not_called()
 
+    @override_settings(DEBUG=True, NEWS_SCHEDULER_TOKEN="")
     def test_scheduler_heartbeat_is_recorded_when_refresh_is_in_cooldown(self):
         with (
             patch("news.views._last_refresh_request", 3599),
@@ -625,4 +629,47 @@ class NewsApiTests(SimpleTestCase):
             )
         self.assertEqual(response.status_code, 429)
         heartbeat.assert_called_once_with()
+        refresh.assert_not_called()
+
+    def test_refresh_accepts_authenticated_remote_scheduler(self):
+        client = APIClient(enforce_csrf_checks=True)
+        refresh_result = {
+            "attempted_at": "2026-10-17T10:00:00+00:00",
+            "sources_attempted": 0,
+            "sources_succeeded": 0,
+            "sources_skipped_for_interval": 0,
+            "article_count": 0,
+            "errors": [],
+        }
+        with (
+            override_settings(DEBUG=False, NEWS_SCHEDULER_TOKEN="remote-worker-token"),
+            patch("news.views._last_refresh_request", 0),
+            patch("news.views.refresh_sources", return_value=refresh_result) as refresh,
+            patch("news.views.record_scheduler_heartbeat"),
+        ):
+            response = client.post(
+                "/api/news/refresh/",
+                data={},
+                format="json",
+                REMOTE_ADDR="198.51.100.10",
+                HTTP_X_NLETA_SCHEDULER="remote-worker-token",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        refresh.assert_called_once_with(source_names=None)
+
+    def test_refresh_rejects_remote_scheduler_without_a_configured_token(self):
+        with (
+            override_settings(DEBUG=False, NEWS_SCHEDULER_TOKEN=""),
+            patch("news.views.refresh_sources") as refresh,
+        ):
+            response = self.client.post(
+                "/api/news/refresh/",
+                data={},
+                format="json",
+                REMOTE_ADDR="198.51.100.10",
+                HTTP_X_NLETA_SCHEDULER="1",
+            )
+
+        self.assertEqual(response.status_code, 403)
         refresh.assert_not_called()

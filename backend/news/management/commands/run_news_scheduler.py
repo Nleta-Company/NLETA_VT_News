@@ -3,11 +3,15 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 
 from django.conf import settings
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
-from news.services.scheduler import request_api_refresh
+from news.services.scheduler import request_api_refresh, resolve_refresh_url
+
+MAX_REFRESH_ATTEMPTS = 3
+MAX_RETRY_AFTER_SECONDS = 30
 
 
 @contextmanager
@@ -56,27 +60,27 @@ def _scheduler_process_lock():
 
 
 class Command(BaseCommand):
-    help = "Periodically asks the local Django API to refresh approved news feeds."
+    help = "Periodically asks the Django API to refresh approved news feeds."
 
     def add_arguments(self, parser):
         parser.add_argument("--once", action="store_true", help="Run a single refresh request and exit.")
 
     def handle(self, *args, **options):
+        try:
+            api_url = resolve_refresh_url(os.environ.get("NEWS_API_REFRESH_URL"))
+        except ValueError as error:
+            raise CommandError(str(error)) from error
         if options["once"]:
-            return self._run_once(api_url=os.environ.get(
-                "NEWS_API_REFRESH_URL",
-                "http://127.0.0.1:8000/api/news/refresh/",
-            ))
+            return self._run_once(api_url=api_url)
         try:
             with _scheduler_process_lock():
-                self._run_loop()
+                self._run_loop(api_url)
         except RuntimeError as error:
-            self.stderr.write(str(error))
-            return
+            raise CommandError(str(error)) from error
 
     def _run_once(self, api_url):
         try:
-            result = request_api_refresh(api_url, heartbeat=False)
+            result = self._request_with_retries(api_url, heartbeat=False)
             self.stdout.write(
                 f"Refresh completed: {result.get('sources_succeeded', 0)}/"
                 f"{result.get('sources_attempted', 0)} sources; "
@@ -84,20 +88,22 @@ class Command(BaseCommand):
                 f"{result.get('article_count', 0)} cached eligible articles."
             )
         except HTTPError as error:
-            self.stderr.write(
-                f"Refresh API returned HTTP {error.code}: "
-                f"{error.read().decode('utf-8', 'replace')[:500]}"
-            )
+            raise CommandError(f"Refresh API returned HTTP {error.code}.") from None
         except (URLError, TimeoutError, ValueError, OSError) as error:
-            self.stderr.write(f"Refresh API unavailable: {error}")
+            raise CommandError(
+                f"Refresh API request failed ({type(error).__name__})."
+            ) from None
 
-    def _run_loop(self):
-        api_url = os.environ.get("NEWS_API_REFRESH_URL", "http://127.0.0.1:8000/api/news/refresh/")
+    def _run_loop(self, api_url):
         interval = settings.NEWS_REFRESH_INTERVAL_SECONDS
-        self.stdout.write(f"Scheduler started; API refresh target {api_url}; interval {interval}s.")
+        hostname = urlsplit(api_url).hostname
+        self.stdout.write(
+            f"Scheduler started; refresh host {hostname}; interval {interval}s."
+        )
         while True:
+            cycle_started = time.monotonic()
             try:
-                result = request_api_refresh(api_url, heartbeat=True)
+                result = self._request_with_retries(api_url, heartbeat=True)
                 self.stdout.write(
                     f"Refresh completed: {result.get('sources_succeeded', 0)}/"
                     f"{result.get('sources_attempted', 0)} sources; "
@@ -105,8 +111,26 @@ class Command(BaseCommand):
                     f"{result.get('article_count', 0)} cached eligible articles."
                 )
             except HTTPError as error:
-                self.stderr.write(f"Refresh API returned HTTP {error.code}: {error.read().decode('utf-8', 'replace')[:500]}")
+                self.stderr.write(f"Refresh API returned HTTP {error.code}.")
             except (URLError, TimeoutError, ValueError, OSError) as error:
-                self.stderr.write(f"Refresh API unavailable: {error}")
+                self.stderr.write(
+                    f"Refresh API request failed ({type(error).__name__})."
+                )
 
-            time.sleep(interval)
+            time.sleep(max(0, interval - (time.monotonic() - cycle_started)))
+
+    def _request_with_retries(self, api_url, heartbeat):
+        for attempt in range(MAX_REFRESH_ATTEMPTS):
+            try:
+                return request_api_refresh(api_url, heartbeat=heartbeat)
+            except HTTPError as error:
+                retryable = error.code == 408 or error.code == 429 or 500 <= error.code < 600
+                if not retryable or attempt == MAX_REFRESH_ATTEMPTS - 1:
+                    raise
+                retry_after = error.headers.get("Retry-After", "") if error.headers else ""
+                delay = min(int(retry_after), MAX_RETRY_AFTER_SECONDS) if retry_after.isdigit() else 2 ** attempt
+            except (URLError, TimeoutError, ValueError, OSError):
+                if attempt == MAX_REFRESH_ATTEMPTS - 1:
+                    raise
+                delay = 2 ** attempt
+            time.sleep(delay)

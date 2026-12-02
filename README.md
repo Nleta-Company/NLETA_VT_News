@@ -6,6 +6,8 @@ NLETA VT News is a React/Vite editorial client backed by a Django REST Framework
 
 - `frontend/`: React 18, JavaScript JSX, Vite, Tailwind CSS, Framer Motion and GSAP ScrollTrigger.
 - `backend/`: Python 3.11+, Django and Django REST Framework. The backend has no database.
+- Local mode is the default outside Render (`DJANGO_DEBUG=true`); Render defaults to production mode and rejects `DJANGO_DEBUG=true`.
+- Django and Vite do not load `.env` files. Local development uses safe defaults; production configuration is supplied through the service environment.
 - `backend/news/services/source_registry.py`: operational feed/search adapters and documented, unconfigured candidates.
 - `backend/news/services/discovery.py`: GDELT full-text query construction and official YouTube Data API response parsing.
 - `backend/news/services/fetcher.py`: scheduled source polling, RSS/Atom/HTML/JSON parsing, relevance, validation, deduplication, date/priority filters, diagnostics and cache refresh.
@@ -19,23 +21,17 @@ Start the backend from its directory:
 
 ```powershell
 Set-Location "C:\Users\ajays\OneDrive\Desktop\Nelta_VT_News\nleta-vt-news\backend"
+'RENDER','RENDER_EXTERNAL_HOSTNAME','DJANGO_SECRET_KEY','NEWS_SCHEDULER_TOKEN','NEWS_API_REFRESH_URL','NEWS_CACHE_PATH' | ForEach-Object { Remove-Item -LiteralPath ("Env:\" + $_) -ErrorAction SilentlyContinue }
+$env:DJANGO_DEBUG = 'true'
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 python manage.py runserver 127.0.0.1:8000
 ```
 
-In another terminal, activate the same environment and start the scheduler:
+Leave that terminal running. To stop the backend, press `Ctrl+C` in that terminal.
 
-```powershell
-Set-Location "C:\Users\ajays\OneDrive\Desktop\Nelta_VT_News\nleta-vt-news\backend"
-.\.venv\Scripts\Activate.ps1
-python manage.py run_news_scheduler
-```
-
-The global scheduler refreshes immediately and repeats every 120 seconds, yielding 30 possible cycles per hour. `NEWS_REFRESH_INTERVAL_SECONDS` is fixed to 120 seconds by the project for deployment consistency. It must run as a separate process; `runserver` does not start it. The API owns source requests and cache state. A process lock prevents duplicate scheduler workers.
-
-Start the frontend:
+In a second terminal, start the frontend:
 
 ```powershell
 Set-Location "C:\Users\ajays\OneDrive\Desktop\Nelta_VT_News\nleta-vt-news\frontend"
@@ -43,7 +39,36 @@ npm install
 npm run dev
 ```
 
-Open `http://127.0.0.1:5173/`. Vite proxies `/api` to `http://127.0.0.1:8000`. Configure `VITE_API_PROXY_TARGET` or `VITE_API_BASE_URL` to use another backend.
+Leave it running and open `http://127.0.0.1:5173/`. The Vite development proxy defaults to the local Django server at `http://127.0.0.1:8000`; `VITE_API_PROXY_TARGET` may select another HTTP loopback address, but remote targets are rejected. Development ignores `VITE_API_BASE_URL`. Vite reads no project `.env` files. Press `Ctrl+C` in this terminal to stop Vite.
+
+In a third terminal, activate the backend environment and start the optional local scheduler:
+
+```powershell
+Set-Location "C:\Users\ajays\OneDrive\Desktop\Nelta_VT_News\nleta-vt-news\backend"
+'RENDER','RENDER_EXTERNAL_HOSTNAME','DJANGO_SECRET_KEY','NEWS_SCHEDULER_TOKEN','NEWS_CACHE_PATH' | ForEach-Object { Remove-Item -LiteralPath ("Env:\" + $_) -ErrorAction SilentlyContinue }
+Remove-Item Env:\NEWS_API_REFRESH_URL -ErrorAction SilentlyContinue
+$env:DJANGO_DEBUG = 'true'
+.\.venv\Scripts\Activate.ps1
+python manage.py run_news_scheduler
+```
+
+The scheduler defaults to the local API and rejects a non-loopback target while `DEBUG` is enabled. It refreshes immediately and then keeps a 120-second start-to-start cadence. Only run one scheduler at a time; the process lock rejects a duplicate. Press `Ctrl+C` to stop it.
+
+Check local API endpoints from PowerShell:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/api/news/health/
+Invoke-RestMethod "http://127.0.0.1:8000/api/news/?date=today&limit=1000"
+Invoke-RestMethod http://127.0.0.1:8000/api/news/status/
+```
+
+Safely verify the local refresh endpoint without polling sources by submitting an empty source allowlist:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/news/refresh/ -ContentType "application/json" -Body '{"source_names":[]}'
+```
+
+The local JSON cache defaults to `backend/.cache/news-cache.json`. The API owns cache writes; the scheduler only calls the refresh endpoint. Production uses the separately configured Render cache path below.
 
 ## API and date sections
 
@@ -84,7 +109,7 @@ The registry includes:
 
 ### YouTube API key setup
 
-The local backend key file is `backend/.env`. It has the blank placeholder `YOUTUBE_DATA_API_KEY=`; `.env.example` has the same placeholder. Paste the key locally after enabling **YouTube Data API v3** in your Google Cloud project and restricting the key to that API. Do not send the key in chat, add it to frontend environment variables, or commit either `.env` file. Django loads `backend/.env` at settings startup through `python-dotenv`; restart both backend and scheduler after adding or changing the value.
+To enable YouTube locally, provide `YOUTUBE_DATA_API_KEY` as a backend process environment variable after enabling **YouTube Data API v3** in your Google Cloud project and restricting the key to that API. Do not put it in frontend variables or source files. Django does not load `.env` files; restart the backend and scheduler after changing their process environment.
 
 Run these commands in two separate PowerShell terminals from the project root:
 
@@ -127,7 +152,39 @@ Google News RSS is not polled. Live endpoints returned a feed notice limiting us
 
 ## Configuration and verification
 
-For deployments, configure `DJANGO_SECRET_KEY`, `DJANGO_DEBUG=false`, `DJANGO_ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`, and a private `NEWS_SCHEDULER_TOKEN` shared by the API and scheduler. Optional `NEWS_REFRESH_INTERVAL_SECONDS`, `NEWS_REFRESH_COOLDOWN_SECONDS`, and `NEWS_CACHE_PATH` control refresh and local cache behavior. Never commit secrets.
+### Render deployment
+
+The project root (the directory containing this README and `Procfile`) is the Render Root Directory; leave the Root Directory field blank or set it to `.`.
+
+- **Web Service Build Command:** `pip install -r backend/requirements.txt`
+- **Web Service Start Command:** `cd backend && gunicorn config.wsgi:application --bind 0.0.0.0:$PORT --access-logfile - --error-logfile -`
+- **Background Worker Build Command:** `pip install -r backend/requirements.txt`
+- **Background Worker Start Command:** `cd backend && python manage.py run_news_scheduler`
+
+Attach a persistent disk to the **Web Service** with mount path `/var/data`. Set `NEWS_CACHE_PATH=/var/data/news-cache.json` on the web service. The Django web service alone reads and writes this cache; the worker calls its HTTPS refresh API and must not receive a separate cache path or disk.
+
+Set these Web Service environment variables in Render:
+
+- `DJANGO_SECRET_KEY`: a newly generated private Django secret.
+- `DJANGO_DEBUG=false`
+- `DJANGO_ALLOWED_HOSTS`: the actual Render web-service hostname, without scheme or path (for example, the hostname shown in that service's Render dashboard).
+- `CORS_ALLOWED_ORIGINS=https://nleta-vt-news.vercel.app`
+- `CSRF_TRUSTED_ORIGINS=https://nleta-vt-news.vercel.app`
+- `NEWS_SCHEDULER_TOKEN`: a newly generated private token.
+- `NEWS_CACHE_PATH=/var/data/news-cache.json`
+
+Set these Background Worker environment variables:
+
+- `DJANGO_SECRET_KEY`: a private Django secret (it can be the web service's value).
+- `DJANGO_DEBUG=false`
+- `NEWS_SCHEDULER_TOKEN`: the exact same private token configured on the Web Service.
+- `NEWS_API_REFRESH_URL`: `https://<actual-render-web-service-hostname>/api/news/refresh/`
+
+The worker requires HTTPS and a configured token outside development. It retries transient request failures, uses a 300-second HTTP timeout, reports status without logging response bodies or credentials, and schedules cycles at the existing 120-second cadence. The refresh API validates the token independently of the worker's IP address. Do not configure the worker with `NEWS_CACHE_PATH`; cache updates happen only inside the web service.
+
+The frontend already reads `VITE_API_BASE_URL` in `frontend/src/services/newsApi.js`. To connect the deployed Vercel frontend, configure this Vercel build environment variable as `https://<actual-render-web-service-hostname>/api/news/`, then redeploy the frontend yourself. No Render hostname is assumed here, and deployment or live connectivity has not been performed or verified.
+
+For local development, the cache defaults to `backend/.cache/news-cache.json`. Production mode requires `DJANGO_DEBUG=false`, a `DJANGO_SECRET_KEY`, the scheduler token, and an HTTPS non-loopback `NEWS_API_REFRESH_URL` on the worker. Production CORS is restricted to `https://nleta-vt-news.vercel.app`; local origins are enabled only in development. Never commit secrets.
 
 Run backend tests from `backend/`:
 

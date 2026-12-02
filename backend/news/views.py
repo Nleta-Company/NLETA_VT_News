@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+import hmac
 import threading
 import time
 
@@ -97,14 +98,21 @@ def news_refresh(request):
     scheduler_header = request.headers.get("X-Nleta-Scheduler", "")
     remote_addr = request.META.get("REMOTE_ADDR", "")
     is_loopback = remote_addr in {"127.0.0.1", "::1"}
-    is_scheduler = is_loopback and (
-        scheduler_header == settings.NEWS_SCHEDULER_TOKEN if settings.NEWS_SCHEDULER_TOKEN
-        else scheduler_header == "1"
+    scheduler_token = settings.NEWS_SCHEDULER_TOKEN
+    is_scheduler = bool(scheduler_token) and hmac.compare_digest(
+        scheduler_header, scheduler_token
     )
+    is_scheduler = is_scheduler or (
+        settings.DEBUG and is_loopback and not scheduler_token and scheduler_header == "1"
+    )
+    is_local_development = settings.DEBUG and is_loopback
     one_shot = request.headers.get("X-Nleta-Scheduler-Mode") == "one-shot"
 
-    if not is_scheduler and not (settings.DEBUG and is_loopback):
-        return Response({"detail": "Refresh is restricted to the local development host or scheduler."}, status=status.HTTP_403_FORBIDDEN)
+    if not is_scheduler and not is_local_development:
+        return Response(
+            {"detail": "Refresh is restricted to the local development host or authenticated scheduler."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
 
     if not isinstance(request.data, Mapping):
         return Response(
