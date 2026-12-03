@@ -22,6 +22,7 @@ from bs4 import BeautifulSoup
 from dateutil import parser as date_parser
 from dateutil.relativedelta import relativedelta
 from django.conf import settings
+from django.utils.dateparse import parse_datetime
 from django.utils import timezone as django_timezone
 
 from news.services.article_validator import (
@@ -3825,7 +3826,26 @@ def refresh_sources(force=False, source_names=None, gdelt_search_specs=None):
 
 def record_scheduler_heartbeat(timestamp=None):
     global _last_scheduler_heartbeat_at
-    _last_scheduler_heartbeat_at = timestamp or _now()
+    heartbeat_at = timestamp or _now()
+    _last_scheduler_heartbeat_at = heartbeat_at
+    path = _scheduler_heartbeat_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(heartbeat_at.isoformat(), encoding="utf-8")
+
+
+def _scheduler_heartbeat_path():
+    return Path(settings.NEWS_CACHE_PATH).with_name("scheduler-heartbeat.txt")
+
+
+def _get_scheduler_heartbeat():
+    try:
+        value = _scheduler_heartbeat_path().read_text(encoding="utf-8").strip()
+        heartbeat_at = parse_datetime(value)
+        if heartbeat_at is not None:
+            return heartbeat_at
+    except (OSError, ValueError):
+        pass
+    return _last_scheduler_heartbeat_at
 
 
 def _reprocess_cached_articles(articles):
@@ -4036,7 +4056,8 @@ def get_runtime_status():
     _initialize_source_state()
     now = _now()
     last_success_age = (now - _last_refresh_at).total_seconds() if _last_refresh_at else None
-    heartbeat_age = (now - _last_scheduler_heartbeat_at).total_seconds() if _last_scheduler_heartbeat_at else None
+    heartbeat_at = _get_scheduler_heartbeat()
+    heartbeat_age = (now - heartbeat_at).total_seconds() if heartbeat_at else None
     running_window = max(settings.NEWS_REFRESH_INTERVAL_SECONDS * 1.5, 60)
     publisher_records = {}
     cached_publisher_records = {}
@@ -4099,7 +4120,7 @@ def get_runtime_status():
             "refresh_interval_seconds": settings.NEWS_REFRESH_INTERVAL_SECONDS,
             "last_refresh_at": _last_refresh_at.isoformat() if _last_refresh_at else None,
             "last_refresh_started_at": _last_refresh_started_at.isoformat() if _last_refresh_started_at else None,
-            "last_heartbeat_at": _last_scheduler_heartbeat_at.isoformat() if _last_scheduler_heartbeat_at else None,
+            "last_heartbeat_at": heartbeat_at.isoformat() if heartbeat_at else None,
             "cache_age_seconds": last_success_age,
             "last_refresh_error": _last_refresh_error,
             "cache_persist_error": _last_cache_persist_error,

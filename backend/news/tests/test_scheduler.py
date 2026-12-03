@@ -35,7 +35,7 @@ class SchedulerServiceTests(SimpleTestCase):
         with patch("news.services.scheduler.urlopen", return_value=response) as urlopen:
             result = request_api_refresh("http://127.0.0.1:8000/api/news/refresh/")
         self.assertEqual(result["sources_succeeded"], 1)
-        self.assertEqual(urlopen.call_args.kwargs["timeout"], 300)
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 900)
 
     @override_settings(DEBUG=False, NEWS_SCHEDULER_TOKEN="scheduler-test-token")
     def test_production_scheduler_requires_https_and_a_configured_token(self):

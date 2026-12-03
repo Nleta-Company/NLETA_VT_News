@@ -10,6 +10,27 @@ from news.services.cache_store import load_articles, save_articles
 
 
 class ArticleCacheTests(SimpleTestCase):
+    def test_scheduler_heartbeat_is_persisted_and_loaded_from_cache_directory(self):
+        heartbeat_at = datetime(2026, 10, 31, 9, 0, tzinfo=timezone.utc)
+        with TemporaryDirectory() as temporary_directory:
+            cache_path = Path(temporary_directory) / "news-cache.json"
+            with patch.object(fetcher.settings, "NEWS_CACHE_PATH", cache_path), patch.object(
+                fetcher, "_last_scheduler_heartbeat_at", None
+            ):
+                fetcher.record_scheduler_heartbeat(heartbeat_at)
+                fetcher._last_scheduler_heartbeat_at = None
+
+                self.assertEqual(
+                    (Path(temporary_directory) / "scheduler-heartbeat.txt").read_text(
+                        encoding="utf-8"
+                    ),
+                    heartbeat_at.isoformat(),
+                )
+                self.assertEqual(fetcher._get_scheduler_heartbeat(), heartbeat_at)
+                (Path(temporary_directory) / "scheduler-heartbeat.txt").unlink()
+                fetcher._last_scheduler_heartbeat_at = heartbeat_at
+                self.assertEqual(fetcher._get_scheduler_heartbeat(), heartbeat_at)
+
     def test_articles_survive_a_cache_store_reload(self):
         article = {
             "source": "Elevator World",

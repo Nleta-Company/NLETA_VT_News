@@ -53,7 +53,7 @@ def resolve_refresh_url(api_url=None):
     return api_url
 
 
-def request_api_refresh(api_url=None, timeout=300, heartbeat=True):
+def request_api_refresh(api_url=None, timeout=900, heartbeat=True):
     api_url = resolve_refresh_url(api_url)
     headers = {"Content-Type": "application/json"}
     headers["X-Nleta-Scheduler"] = settings.NEWS_SCHEDULER_TOKEN or "1"
